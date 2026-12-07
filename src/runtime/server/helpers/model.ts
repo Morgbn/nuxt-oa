@@ -233,7 +233,7 @@ export default class Model<T extends OaModelName> extends Hookable<ModelNuxtOaHo
     this.getAllCleaner = el => this.cleanJSON(el)
   }
 
-  get collection() {
+  get collection(): Collection<OaDbItem<T>> {
     if (!this.skipHookBeforeGetCol) // check if dbName was not already set in this.db('…')
       // call onBeforeGetCollection and not this.callHook('collection:before',…) to have instantly set dbName
       this.onBeforeGetCollection({ setDb: (name: string) => this.db(name), defaultDbName })
@@ -1103,7 +1103,7 @@ export default class Model<T extends OaModelName> extends Hookable<ModelNuxtOaHo
   }
 
   /** Selects encrypted documents and returns the selected documents */
-  async findEncrypted(filter: Filter<OaDbItem<T>>) {
+  async findEncrypted(filter: Filter<OaDbItem<T>>): Promise<WithId<OaDbItem<T>>[]> {
     return await this.cursorFindEncrypted(filter, true)
   }
 
