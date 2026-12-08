@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, watch } from 'node:fs'
 import { useLogger, defineNuxtModule, createResolver, addServerHandler, addImports, addPlugin, addTemplate, addTypeTemplate, updateTemplates } from '@nuxt/kit'
 import type { Nuxt } from '@nuxt/schema'
 import chalk from 'chalk'
@@ -8,58 +8,79 @@ import type { ModuleOptions, Schema, DefsSchema } from './runtime/types'
 
 const logger = useLogger('nuxt-oa')
 
-const getSchemas = (options: ModuleOptions, nuxt: Nuxt) => {
+type Collected = { schemasByName: Record<string, Schema>, defsById: Record<string, DefsSchema> }
+
+/** Read a schemas folder into the collected ones (earlier = higher priority), optionally only some models; returns the model names found */
+const readSchemasFolder = (rootFolder: string, { schemasByName, defsById }: Collected, models?: Set<string>) => {
+  const found = new Set<string>()
+  if (!existsSync(rootFolder) || !lstatSync(rootFolder).isDirectory()) return found
+  const stack: [string, string][] = [[rootFolder, '']]
+  while (stack.length) {
+    const [folder, prefix] = stack.shift()!
+    const resolver = createResolver(folder)
+    for (const file of readdirSync(folder)) { // Read schemas
+      const path = resolver.resolve(file)
+
+      if (lstatSync(path).isDirectory()) {
+        const first = file.charAt(0)
+        stack.push([path, first === first.toLowerCase() ? prefix : `${prefix}${file}`]) // use folders whose first letter is lowercase as a logical grouping (without naming)
+        continue
+      }
+
+      const name = `${prefix}${file.split('.').slice(0, -1).join('.')}`
+      if (name !== 'defs' && models && !models.has(name)) continue
+      const schema = JSON.parse(readFileSync(path, 'utf-8'))
+      if (name === 'defs') { // definitions file
+        const { $id, definitions } = schema as DefsSchema
+        const existing = defsById[$id]
+        if (existing) { // extends definitions
+          for (const [key, def] of Object.entries(definitions)) {
+            existing.definitions[key] ||= def // earlier = higher priority -> don't replace previous def
+          }
+        } else {
+          defsById[$id] = schema
+        }
+        continue
+      }
+      found.add(name)
+      if (!schemasByName[name]) { // schema file, earlier = higher priority
+        schemasByName[name] = schema
+      } else if (schemasByName[name].$extends === true) { // merge onto the lower-priority layer's schema
+        schemasByName[name] = defu(schemasByName[name], schema)
+      }
+    }
+  }
+  return found
+}
+
+const getSchemas = (options: ModuleOptions, nuxt: Nuxt, warn = true) => {
   // Get schemas & defs
-  const schemasByName: Record<string, Schema> = {}
-  const defsById: Record<string, DefsSchema> = {}
+  const acc: Collected = { schemasByName: {}, defsById: {} }
+  const extraFolders: Required<ModuleOptions>['extraSchemas'] = []
   for (const layer of nuxt.options._layers) {
-    const { oa } = layer.config
+    const oa = layer.config.oa || undefined
     if (oa) {
       if (!options.dbUrl && oa.dbUrl) options.dbUrl = oa.dbUrl // earlier = higher priority
       if (!options.openApiPath && oa.openApiPath) options.openApiPath = oa.openApiPath
       if (!options.scalarPath && oa.scalarPath) options.scalarPath = oa.scalarPath
     }
     const layerResolver = createResolver(layer.cwd)
-    const schemasFolderPath = layerResolver.resolve(oa?.schemasFolder ?? options.schemasFolder)
-    if (!existsSync(schemasFolderPath)) continue
-    if (!lstatSync(schemasFolderPath).isDirectory()) continue
-
-    const stack = [[schemasFolderPath, '']]
-    while (stack.length) {
-      const [folder, prefix] = stack.shift()!
-      const resolver = createResolver(folder)
-      for (const file of readdirSync(folder)) { // Read schemas
-        const path = resolver.resolve(file)
-
-        if (lstatSync(path).isDirectory()) {
-          stack.push([path, file[0] === file[0].toLowerCase() ? prefix : `${prefix}${file}`]) // use folders whose first letter is lowercase as a logical grouping (without naming)
-          continue
-        }
-
-        const name = `${prefix}${file.split('.').slice(0, -1).join('.')}`
-        const schema = JSON.parse(readFileSync(path, 'utf-8'))
-        if (name === 'defs') { // definitions file
-          const { $id, definitions } = schema as DefsSchema
-          if (defsById[$id]) { // extends definitions
-            for (const key in definitions) {
-              if (!defsById[$id].definitions[key]) { // earlier = higher priority -> don't replace previous def
-                defsById[$id].definitions[key] = definitions[key]
-              }
-            }
-          } else {
-            defsById[$id] = schema
-          }
-        } else if (!schemasByName[name]) { // schema file, earlier = higher priority
-          schemasByName[name] = schema
-        } else if (schemasByName[name].$extends === true) { // merge onto the lower-priority layer's schema
-          schemasByName[name] = defu(schemasByName[name], schema)
-        }
-      }
-    }
+    for (const extra of oa?.extraSchemas ?? []) extraFolders.push({ ...extra, folder: layerResolver.resolve(extra.folder) })
+    readSchemasFolder(layerResolver.resolve(oa?.schemasFolder ?? options.schemasFolder), acc)
   }
+  for (const { folder, models } of extraFolders) { // after layers = lower priority
+    if (!existsSync(folder)) {
+      if (warn) logger.warn(`Extra schemas folder not found: ${folder}`)
+      continue
+    }
+    const found = readSchemasFolder(folder, acc, models && new Set(models))
+    const missing = models?.filter(m => !found.has(m))
+    if (warn && missing?.length) logger.warn(`Model(s) not found in ${folder}: ${missing.join(', ')}`)
+  }
+  const { schemasByName, defsById } = acc
   for (const schema of Object.values(schemasByName)) delete schema.$extends // internal directive, fully resolved by now
   const defsSchemas = Object.values(defsById)
-  return { schemasByName, defsSchemas, defsById }
+  return { schemasByName, defsSchemas, defsById, extraFolders: extraFolders.map(e => e.folder) }
 }
 
 export default defineNuxtModule<ModuleOptions>({
@@ -79,7 +100,7 @@ export default defineNuxtModule<ModuleOptions>({
     maxBulkSize: 500
   },
   async setup(options, nuxt) {
-    const { schemasByName, defsSchemas, defsById } = getSchemas(options, nuxt)
+    const { schemasByName, defsSchemas, defsById, extraFolders } = getSchemas(options, nuxt)
 
     // Set up runtime configuration
     nuxt.options.oa = { ...options }
@@ -243,12 +264,12 @@ export default defineNuxtModule<ModuleOptions>({
     addPlugin(resolve('runtime/plugins/j2u'))
 
     // Add types: explicit OaJson*/OaDb* everywhere, Oa* aliases resolved per context (app = JSON, server = DB)
-    const addOaTypeTemplate = (filename: string, gen: (s: Pick<ReturnType<typeof getSchemas>, 'schemasByName' | 'defsSchemas'>) => string, context: Parameters<typeof addTypeTemplate>[1]) => {
+    const addOaTypeTemplate = (filename: `${string}.d.ts`, gen: (s: Pick<ReturnType<typeof getSchemas>, 'schemasByName' | 'defsSchemas'>) => string, context: Parameters<typeof addTypeTemplate>[1]) => {
       let firstTime = true
       addTypeTemplate({
         filename,
         getContents: () => {
-          const s = firstTime ? { schemasByName, defsSchemas } : getSchemas(options, nuxt) // re-read on schema update
+          const s = firstTime ? { schemasByName, defsSchemas } : getSchemas(options, nuxt, false) // re-read on schema update, already warned at setup
           firstTime = false
           return gen(s)
         }
@@ -286,10 +307,16 @@ export default defineNuxtModule<ModuleOptions>({
       ].join('\n')
     }, { nuxt: true, nitro: true })
     // On update
+    const updateTypes = () => updateTemplates({ filter: t => t.filename.startsWith('types/nuxt-oa') })
     nuxt.hook('builder:watch', (event, path) => {
-      if (path.includes(`${options.schemasFolder}/`)) {
-        updateTemplates({ filter: t => t.filename.startsWith('types/nuxt-oa') })
-      }
+      if (path.includes(`${options.schemasFolder}/`)) updateTypes()
     })
+    if (nuxt.options.dev) { // extra folders are outside nuxt's watched dirs
+      for (const folder of extraFolders) {
+        if (!existsSync(folder)) continue
+        const watcher = watch(folder, { recursive: true }, updateTypes)
+        nuxt.hook('close', () => watcher.close())
+      }
+    }
   }
 })

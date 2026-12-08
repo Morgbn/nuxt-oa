@@ -36,6 +36,12 @@ export interface OpenApiServer {
 
 export interface ModuleOptions {
   schemasFolder: string
+  /** Extra schemas folders (relative to the layer declaring them), read after all layers' `schemasFolder` (lower priority). `defs.json` is always merged */
+  extraSchemas?: {
+    folder: string
+    /** Models to take (default: all) */
+    models?: string[]
+  }[]
   dbUrl: string
   dbOptions?: MongoClientOptions
   cipherAlgo: CipherGCMTypes
